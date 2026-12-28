@@ -1,0 +1,17 @@
+name: Run Luna Crawler
+
+on:
+  workflow_dispatch: # يسمحلك تشغله يدوي بضغطة زر
+  push:
+    branches: [main]
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check code
+        run: cargo check
+      - name: Run crawler on example.com
+        run: cargo run -- https://example.com
