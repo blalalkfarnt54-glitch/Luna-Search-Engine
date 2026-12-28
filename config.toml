@@ -1,0 +1,21 @@
+# Luna Search Engine - crawler configuration
+# These settings are documentation/configuration for the next crawler version.
+# The current src/main.rs does not load this file yet.
+
+[crawler]
+user_agent = "LunaSearchBot/0.1"
+request_timeout_seconds = 20
+max_redirects = 5
+max_page_size_mb = 2
+max_links_per_page = 20
+
+[politeness]
+# Keep requests slow and controlled while testing.
+max_concurrent_requests = 2
+delay_between_requests_ms = 1500
+respect_robots_txt = true
+
+[safety]
+# These protections must be implemented in code before broad crawling.
+block_private_network_addresses = true
+allow_only_http_and_https = true
