@@ -1,48 +1,74 @@
 name: Run Luna Crawler
 
 on:
-  workflow_dispatch: # يسمحلك تشغله يدوي بضغطة زر
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-run:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Check code
-        run: cargo check
-
-      - name: Run crawler on example.com
-        run: cargo run -- https://example.com
-
-      - name: Build results.json for search.html
+      - name: Crawl sites
         run: |
-          python3 - <<'EOF'
-          import json, pathlib
-          p = pathlib.Path("crawl_results.jsonl")
-          items = []
-          if p.exists():
-              for line in p.read_text(encoding="utf-8").splitlines():
-                  line = line.strip()
-                  if line:
-                      items.append(json.loads(line))
-          pathlib.Path("results.json").write_text(
-              json.dumps(items, ensure_ascii=False, indent=2),
-              encoding="utf-8"
-          )
-          print(f"Wrote {len(items)} items to results.json")
-          EOF
+          cargo build --release
+          : > all.jsonl
+          for url in \
+            https://ar.wikipedia.org/ \
+            https://developer.mozilla.org/en-US/docs/Web \
+            https://docs.python.org/3/tutorial/ \
+            https://doc.rust-lang.org/book/
+          do
+            rm -f crawl_results.jsonl
+            cargo run --release -- "$url" || echo "::warning::Crawl failed: $url"
+            if [ -f crawl_results.jsonl ]; then
+              cat crawl_results.jsonl >> all.jsonl
+              echo >> all.jsonl
+            fi
+          done
 
-      - name: Commit results.json
+      - name: Upload to D1
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add results.json
-          git diff --cached --quiet || git commit -m "Update search results.json"
-          git push
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          rows = {}
+          for line in open("all.jsonl", encoding="utf-8"):
+              if not line.strip():
+                  continue
+              p = json.loads(line)
+              url = p.get("final_url") or p.get("url")
+              if url:
+                  rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
+          rows = list(rows.values())
+          if not rows:
+              sys.exit("No pages crawled")
+
+          api = ("https://api.cloudflare.com/client/v4/accounts/"
+                 + os.environ["CF_ACCOUNT_ID"].strip()
+                 + "/d1/database/5d892ba1-4184-432f-9ef4-1d1baaa214dd/query")
+          headers = {"Authorization": "Bearer " + os.environ["CF_API_TOKEN"].strip(),
+                     "Content-Type": "application/json"}
+
+          for i in range(0, len(rows), 30):
+              chunk = rows[i:i + 30]
+              sql = ("INSERT INTO pages (url, title, text_preview) VALUES "
+                     + ",".join(["(?,?,?)"] * len(chunk))
+                     + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
+                     + " text_preview=excluded.text_preview")
+              body = json.dumps({"sql": sql, "params": [v for r in chunk for v in r]}).encode()
+              try:
+                  urllib.request.urlopen(urllib.request.Request(api, body, headers), timeout=60).read()
+              except urllib.error.HTTPError as e:
+                  sys.exit(f"D1 error {e.code}: {e.read().decode()[:500]}")
+              time.sleep(0.5)
+          print(f"Uploaded {len(rows)} pages to D1")
+          PY
