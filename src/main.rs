@@ -361,7 +361,7 @@ fn extract_links(
         let scheme_ok = if config.safety.allow_only_http_and_https {
             matches!(absolute_url.scheme(), "http" | "https")
         } else {
-            !absolute_url.cannot_be_base()
+            !absolute_url.cannot_be_a_base()
         };
         if !scheme_ok {
             continue;
