@@ -1,48 +1,58 @@
-name: Run Luna Crawler
+# Luna Search Engine
 
-on:
-  workflow_dispatch: # يسمحلك تشغله يدوي بضغطة زر
-  push:
-    branches: [main]
+A standalone web crawler and search engine foundation for Luna AI.
 
-permissions:
-  contents: write
+## Current Status
 
-jobs:
-  build-and-run:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+This is the working MVP of Luna Search Engine (v0.5). It can:
 
-      - name: Check code
-        run: cargo check
+- Crawl pages recursively using BFS with max_depth, max_pages, and same_host_only limits.
+- Enforce SSRF protection (is_public_ip, DNS lookup, and pinned socket addresses) and strict redirect/size limits.
+- Respect basic robots.txt rules with per-host caching and request politeness delays.
+- Extract titles, clean body text (skipping script, style, and noscript), and normalized links.
+- Save crawled records to crawl_results.jsonl and export results.json for the web UI.
+- Search saved results from the CLI (cargo run -- search "query") and via search.html.
 
-      - name: Run crawler on example.com
-        run: cargo run -- https://example.com
+## Requirements
 
-      - name: Build results.json for search.html
-        run: |
-          python3 - <<'EOF'
-          import json, pathlib
-          p = pathlib.Path("crawl_results.jsonl")
-          items = []
-          if p.exists():
-              for line in p.read_text(encoding="utf-8").splitlines():
-                  line = line.strip()
-                  if line:
-                      items.append(json.loads(line))
-          pathlib.Path("results.json").write_text(
-              json.dumps(items, ensure_ascii=False, indent=2),
-              encoding="utf-8"
-          )
-          print(f"Wrote {len(items)} items to results.json")
-          EOF
+- Rust stable
+- Cargo
+- Python 3 (used in CI to export results.json from crawl_results.jsonl)
 
-      - name: Commit results.json
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add results.json
-          git diff --cached --quiet || git commit -m "Update search results.json"
-          git push
+## Run
+
+Crawl a starting URL:
+cargo run -- [https://example.com](https://example.com)
+
+Search crawled results from the CLI:
+cargo run -- search "example"
+
+## Project Structure
+
+Luna-Search-Engine/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
+├── src/
+│   └── main.rs
+├── Cargo.toml
+├── config.toml
+├── README.md
+├── LICENSE
+├── search.html
+└── results.json
+
+## Future Development
+
+1. Local Search Index (e.g., SQLite FTS5)
+2. Hosted Search API
+3. Direct Integration Inside the Luna App
+4. Scheduled Multi-Source Crawls & Ranking Improvements
+
+## Responsible Crawling
+
+The crawler must respect robots.txt, website terms, rate limits, and access restrictions. It must also block requests to private and internal network addresses.
+
+## License
+
+MIT
