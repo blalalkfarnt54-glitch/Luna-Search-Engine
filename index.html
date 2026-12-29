@@ -16,6 +16,11 @@
     .result a { color: #60a5fa; text-decoration: none; font-weight: 700; font-size: 17px; display: block; margin-bottom: 4px; }
     .url { color: #94a3b8; font-size: 12px; word-break: break-all; margin-bottom: 8px; }
     .snippet { color: #cbd5e1; font-size: 14px; line-height: 1.5; }
+    .search-row { flex-wrap: wrap; }
+    input { flex-basis: 100%; }
+    .search-row button { flex: 1; }
+    #ask { background: #7c3aed; }
+    #answer:not(:empty) { white-space: pre-wrap; line-height: 1.7; border: 1px solid #7c3aed; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
   </style>
 </head>
 <body>
@@ -24,8 +29,10 @@
     <div class="search-row">
       <input id="q" type="text" dir="auto" placeholder="اكتب كلمة للبحث..." />
       <button id="btn" type="button">بحث</button>
+      <button id="ask" type="button">اسأل Luna</button>
     </div>
     <div id="status" class="status">اكتب كلمة للبحث.</div>
+    <div id="answer" dir="auto"></div>
     <div id="results"></div>
   </div>
 
@@ -39,6 +46,7 @@
       const statusEl = document.getElementById("status");
       const id = ++latest;
       resultsEl.innerHTML = "";
+      document.getElementById("answer").textContent = "";
 
       if (!q) {
         statusEl.textContent = "اكتب كلمة للبحث.";
@@ -70,6 +78,41 @@
       }
     }
 
+    async function askLuna() {
+      const q = document.getElementById("q").value.trim();
+      if (!q) return;
+      const answerEl = document.getElementById("answer");
+      const resultsEl = document.getElementById("results");
+      const statusEl = document.getElementById("status");
+      const id = ++latest;
+      answerEl.textContent = "";
+      resultsEl.innerHTML = "";
+      statusEl.textContent = "Luna عم تقرأ الصفحات...";
+
+      try {
+        const res = await fetch(API + "ask?q=" + encodeURIComponent(q));
+        if (res.status === 429) {
+          if (id === latest) statusEl.textContent = "أسئلة كتير، استنى دقيقة.";
+          return;
+        }
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const { answer, sources } = await res.json();
+        if (id !== latest) return;
+
+        answerEl.textContent = answer;
+        statusEl.textContent = "الجواب من نموذج ذكي، تأكد من المصادر.";
+        sources.forEach((p, i) => {
+          const link = /^https?:\/\//i.test(p.url) ? p.url : "#";
+          const div = document.createElement("div");
+          div.className = "result";
+          div.innerHTML = `<a href="${escapeHtml(link)}" target="_blank" rel="noopener" dir="auto">[${i + 1}] ${escapeHtml(p.title || link)}</a>`;
+          resultsEl.appendChild(div);
+        });
+      } catch (err) {
+        if (id === latest) statusEl.textContent = "Luna ما قدرت تجاوب، جرّب بعدين.";
+      }
+    }
+
     function escapeHtml(s) {
       return String(s)
         .replace(/&/g, "&amp;")
@@ -79,6 +122,7 @@
     }
 
     document.getElementById("btn").addEventListener("click", runSearch);
+    document.getElementById("ask").addEventListener("click", askLuna);
     document.getElementById("q").addEventListener("keydown", (e) => {
       if (e.key === "Enter") runSearch();
     });
