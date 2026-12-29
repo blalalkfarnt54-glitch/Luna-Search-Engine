@@ -1,0 +1,11 @@
+[
+  {
+    "url": "https://example.com/",
+    "final_url": "https://example.com/",
+    "depth": 0,
+    "title": "Example Domain",
+    "text_length": 156,
+    "text_preview": "This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.",
+    "links": []
+  }
+]
