@@ -1,55 +1,48 @@
+name: Run Luna Crawler
 
-# Luna Search Engine
+on:
+  workflow_dispatch: # يسمحلك تشغله يدوي بضغطة زر
+  push:
+    branches: [main]
 
-A standalone web crawler and search engine foundation for Luna AI.
+permissions:
+  contents: write
 
-## Current Status
+jobs:
+  build-and-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
 
-This is the first crawler prototype. It can:
+      - name: Check code
+        run: cargo check
 
-- Fetch one HTTP or HTTPS page.
-- Extract the page title and body text.
-- Discover up to 20 links from that page.
-- Limit downloaded HTML to 2 MB.
-- Apply request timeouts and redirect limits.
+      - name: Run crawler on example.com
+        run: cargo run -- https://example.com
 
-It does not yet crawl recursively, store pages, build a search index, or check robots.txt.
+      - name: Build results.json for search.html
+        run: |
+          python3 - <<'EOF'
+          import json, pathlib
+          p = pathlib.Path("crawl_results.jsonl")
+          items = []
+          if p.exists():
+              for line in p.read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if line:
+                      items.append(json.loads(line))
+          pathlib.Path("results.json").write_text(
+              json.dumps(items, ensure_ascii=False, indent=2),
+              encoding="utf-8"
+          )
+          print(f"Wrote {len(items)} items to results.json")
+          EOF
 
-## Requirements
-
-- Rust stable
-- Cargo
-
-## Run
-
-```bash
-cargo run -- https://example.com
-```
-
-## Project Structure
-
-```text
-Luna-Search-Engine/
-├── Cargo.toml
-├── README.md
-└── src/
-    └── main.rs
-```
-
-## Future Development
-
-1. Recursive Web Crawler
-2. Robots.txt Support
-3. Content Extraction
-4. Database Integration
-5. Search Indexing
-6. Search API
-7. Automatic Page Updates
-
-## Responsible Crawling
-
-The crawler must respect robots.txt, website terms, rate limits, and access restrictions. It must also block requests to private and internal network addresses.
-
-## License
-
-MIT
+      - name: Commit results.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results.json
+          git diff --cached --quiet || git commit -m "Update search results.json"
+          git push
