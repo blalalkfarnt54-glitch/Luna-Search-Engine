@@ -6,8 +6,11 @@ Set these environment variables before running:
   CF_ACCOUNT_ID  - your Cloudflare account id
 Then run: python3 scripts/upload_to_d1.py [crawl_results.jsonl]
 
-Optional: CF_D1_DATABASE_ID to target a different database.
-Safe to re-run: rows are upserted by URL, so duplicates are merged.
+Optional:
+  CF_D1_DATABASE_ID - target a different database
+  UPLOAD_OFFSET     - start from a specific row index (default: 0)
+
+Safe to re-run: duplicate URLs are ignored via INSERT OR IGNORE.
 """
 import json
 import os
@@ -32,7 +35,11 @@ def load_rows(path):
                 continue
             url = page.get("final_url") or page.get("url")
             if url:
-                rows[url] = [url, page.get("title") or "", (page.get("text_preview") or "")[:2000]]
+                rows[url] = [
+                    url,
+                    page.get("title") or "",
+                    (page.get("text_preview") or "")[:2000],
+                ]
     return list(rows.values())
 
 
@@ -55,7 +62,10 @@ def post_query(api, headers, sql, params):
                 time.sleep(wait)
                 continue
             if exc.code == 429:
-                sys.exit("D1 daily write limit reached. Re-run tomorrow; upserts skip nothing already stored.")
+                sys.exit(
+                    "D1 daily write limit reached. Re-run tomorrow with UPLOAD_OFFSET "
+                    "set to the last uploaded count to resume faster."
+                )
             sys.exit(f"D1 error {exc.code}: {detail}")
         except urllib.error.URLError as exc:
             if attempt < 4:
@@ -73,27 +83,36 @@ def main():
     if not token or not account:
         sys.exit("Set CF_API_TOKEN and CF_ACCOUNT_ID environment variables first.")
 
+    try:
+        offset = max(0, int(os.environ.get("UPLOAD_OFFSET", "0").strip()))
+    except ValueError:
+        sys.exit("UPLOAD_OFFSET must be an integer.")
+
     rows = load_rows(path)
     if not rows:
         sys.exit(f"No pages found in {path}. Run the crawler first.")
+
+    if offset >= len(rows):
+        print(f"Nothing to upload: offset ({offset}) >= total rows ({len(rows)}).")
+        return
 
     api = f"https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{db_id}/query"
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
 
     total = len(rows)
-    for start in range(0, total, BATCH_SIZE):
+    uploaded_in_run = 0
+    for start in range(offset, total, BATCH_SIZE):
         chunk = rows[start:start + BATCH_SIZE]
         sql = (
-            "INSERT INTO pages (url, title, text_preview) VALUES "
+            "INSERT OR IGNORE INTO pages (url, title, text_preview) VALUES "
             + ",".join(["(?,?,?)"] * len(chunk))
-            + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
-            + " text_preview=excluded.text_preview"
         )
         post_query(api, headers, sql, [v for row in chunk for v in row])
+        uploaded_in_run += len(chunk)
         print(f"Uploaded {min(start + BATCH_SIZE, total)}/{total}", flush=True)
         time.sleep(0.5)
 
-    print(f"Done. {total} page(s) upserted into D1.")
+    print(f"Done. {uploaded_in_run} row(s) processed (offset={offset}, total={total}).")
 
 
 if __name__ == "__main__":
