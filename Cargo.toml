@@ -1,14 +1,14 @@
 [package]
 name = "luna-search-engine"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 description = "A standalone web crawler and search engine foundation for Luna AI"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2", "gzip", "brotli", "deflate", "stream"] }
 scraper = "0.20"
 url = "2"
 serde = { version = "1", features = ["derive"] }
