@@ -1,9 +1,9 @@
 [crawler]
-user_agent = "LunaSearchBot/0.4 (+crawler; contact: add-your-contact)"
+user_agent = "LunaSearchBot/0.5 (+https://github.com/blalalkfarnt54-glitch/Luna-Search-Engine)"
 request_timeout_seconds = 20
 max_redirects = 5
 max_page_size_mb = 2
-max_links_per_page = 20
+max_links_per_page = 50
 
 [politeness]
 max_concurrent_requests = 2
@@ -15,7 +15,7 @@ block_private_network_addresses = true
 allow_only_http_and_https = true
 
 [crawl]
-max_depth = 1
-max_pages = 15
+max_depth = 3
+max_pages = 250
 same_host_only = true
 output_file = "crawl_results.jsonl"
