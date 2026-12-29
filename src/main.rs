@@ -4,8 +4,8 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -80,7 +80,7 @@ fn default_output_file() -> String {
     "crawl_results.jsonl".to_string()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct CrawledPage {
     url: String,
     final_url: String,
@@ -106,16 +106,16 @@ fn is_public_ip(ip: IpAddr) -> bool {
             !(a == 0
                 || a == 10
                 || a == 127
-                || (a == 100 && (64..=127).contains(&b)) // carrier-grade NAT
+                || (a == 100 && (64..=127).contains(&b))
                 || (a == 169 && b == 254)
                 || (a == 172 && (16..=31).contains(&b))
                 || (a == 192 && b == 168)
                 || (a == 192 && b == 0 && c == 0)
-                || (a == 192 && b == 0 && c == 2) // documentation
-                || (a == 198 && (b == 18 || b == 19)) // benchmarking
-                || (a == 198 && b == 51 && c == 100) // documentation
-                || (a == 203 && b == 0 && c == 113) // documentation
-                || a >= 224 // multicast, reserved, broadcast
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 224
                 || (a == 255 && b == 255 && c == 255 && d == 255))
         }
         IpAddr::V6(ip) => {
@@ -123,7 +123,6 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 return is_public_ip(IpAddr::V4(mapped));
             }
             let segments = ip.segments();
-            // Permit ordinary global-unicast IPv6 only (2000::/3).
             (segments[0] & 0xe000) == 0x2000
                 && !ip.is_loopback()
                 && !ip.is_unspecified()
@@ -140,7 +139,7 @@ async fn checked_socket(url: &Url, block_private: bool) -> Result<Option<SocketA
         if block_private && !is_public_ip(ip) {
             bail!("Blocked non-public destination IP: {ip}");
         }
-        return Ok(None); // IP literal: reqwest connects directly to this exact IP.
+        return Ok(None);
     }
 
     let resolved: Vec<SocketAddr> = lookup_host((host, port))
@@ -156,7 +155,6 @@ async fn checked_socket(url: &Url, block_private: bool) -> Result<Option<SocketA
         bail!("Blocked {host}: DNS returned at least one non-public IP address");
     }
 
-    // Pin the hostname to an address that was just checked.
     Ok(resolved.first().copied())
 }
 
@@ -227,7 +225,6 @@ async fn fetch_safely(
                 .join(location)
                 .context("Could not resolve redirect destination")?;
 
-            // The next loop validates the scheme, resolves DNS, and checks the new IP.
             current = next;
             redirects += 1;
             continue;
@@ -387,6 +384,60 @@ fn extract_links(
     links
 }
 
+fn run_search(output_file: &str, query: &str) -> Result<()> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        bail!("Search query cannot be empty.");
+    }
+
+    let file = File::open(output_file)
+        .with_context(|| format!("Could not open {output_file}. Run the crawler first."))?;
+    let reader = BufReader::new(file);
+
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let mut results: Vec<(usize, CrawledPage)> = Vec::new();
+
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(page) = serde_json::from_str::<CrawledPage>(&line) else {
+            continue;
+        };
+
+        let title_l = page.title.to_lowercase();
+        let preview_l = page.text_preview.to_lowercase();
+        let url_l = page.final_url.to_lowercase();
+
+        let mut score = 0usize;
+        for t in &terms {
+            score += title_l.matches(t).count() * 5;
+            score += url_l.matches(t).count() * 3;
+            score += preview_l.matches(t).count();
+        }
+
+        if score > 0 {
+            results.push((score, page));
+        }
+    }
+
+    results.sort_by(|a, b| b.0.cmp(&a.0));
+
+    println!("Search query: \"{query}\" | Matches: {}", results.len());
+    for (i, (score, page)) in results.iter().take(10).enumerate() {
+        let snippet: String = page.text_preview.chars().take(180).collect();
+        println!(
+            "{}. [score={score}] {}\n   URL: {}\n   Snippet: {snippet}",
+            i + 1,
+            page.title,
+            page.final_url
+        );
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -395,11 +446,19 @@ async fn main() -> Result<()> {
         .init();
 
     let config = load_config()?;
-    let input = std::env::args()
+    let arg1 = std::env::args()
         .nth(1)
-        .context("Usage: cargo run -- https://example.com")?;
+        .context("Usage: cargo run -- <URL>  OR  cargo run -- search \"query\"")?;
 
-    let start_url = Url::parse(&input).context("The supplied URL is invalid")?;
+    if arg1 == "search" {
+        let query = std::env::args()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return run_search(&config.crawl.output_file, &query);
+    }
+
+    let start_url = Url::parse(&arg1).context("The supplied URL is invalid")?;
     validate_url(&start_url, &config)?;
 
     if config.crawler.max_page_size_mb == 0 {
@@ -416,7 +475,7 @@ async fn main() -> Result<()> {
         .saturating_mul(1024);
 
     println!(
-        "Luna Crawler v0.4 - destination safety enabled (max_depth={}, max_pages={}, output={})",
+        "Luna Crawler v0.5 - destination safety enabled (max_depth={}, max_pages={}, output={})",
         config.crawl.max_depth, config.crawl.max_pages, config.crawl.output_file
     );
 
