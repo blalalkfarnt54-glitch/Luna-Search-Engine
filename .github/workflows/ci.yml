@@ -15,6 +15,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Crawl sites
+        # config.toml targets 200k pages for multi-day local runs; cap CI runs
+        # so they finish well inside the 120-minute job timeout.
+        env:
+          LUNA_MAX_PAGES: "250"
+          LUNA_MAX_DEPTH: "3"
         run: |
           cargo build --release
           : > all.jsonl
