@@ -1,14 +1,16 @@
 use anyhow::{bail, Context, Result};
-use reqwest::{header, redirect::Policy, Client, StatusCode};
+use reqwest::{header, redirect::Policy, Client};
 use scraper::{Html, Selector};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
-    fs,
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, OpenOptions},
+    io::Write,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::net::lookup_host;
+use tokio::{net::lookup_host, time::sleep};
+use tracing::{info, warn};
 use url::Url;
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +18,8 @@ struct Config {
     crawler: CrawlerConfig,
     politeness: PolitenessConfig,
     safety: SafetyConfig,
+    #[serde(default)]
+    crawl: CrawlConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +42,53 @@ struct PolitenessConfig {
 struct SafetyConfig {
     block_private_network_addresses: bool,
     allow_only_http_and_https: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CrawlConfig {
+    #[serde(default = "default_max_depth")]
+    max_depth: usize,
+    #[serde(default = "default_max_pages")]
+    max_pages: usize,
+    #[serde(default = "default_true")]
+    same_host_only: bool,
+    #[serde(default = "default_output_file")]
+    output_file: String,
+}
+
+impl Default for CrawlConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: default_max_depth(),
+            max_pages: default_max_pages(),
+            same_host_only: default_true(),
+            output_file: default_output_file(),
+        }
+    }
+}
+
+fn default_max_depth() -> usize {
+    1
+}
+fn default_max_pages() -> usize {
+    15
+}
+fn default_true() -> bool {
+    true
+}
+fn default_output_file() -> String {
+    "crawl_results.jsonl".to_string()
+}
+
+#[derive(Debug, Serialize)]
+struct CrawledPage {
+    url: String,
+    final_url: String,
+    depth: usize,
+    title: String,
+    text_length: usize,
+    text_preview: String,
+    links: Vec<String>,
 }
 
 fn load_config() -> Result<Config> {
@@ -196,6 +247,146 @@ async fn fetch_safely(
     }
 }
 
+async fn fetch_disallowed_prefixes(origin_url: &Url, config: &Config) -> Vec<String> {
+    let Ok(mut robots_url) = origin_url.join("/robots.txt") else {
+        return Vec::new();
+    };
+    robots_url.set_query(None);
+    robots_url.set_fragment(None);
+
+    let Ok((resp, _)) = fetch_safely(robots_url, config, 256 * 1024).await else {
+        return Vec::new();
+    };
+    let Ok(text) = resp.text().await else {
+        return Vec::new();
+    };
+
+    let mut applies_to_all = false;
+    let mut disallowed = Vec::new();
+
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "user-agent" {
+                applies_to_all = val == "*";
+            } else if key == "disallow" && applies_to_all && !val.is_empty() {
+                disallowed.push(val.to_string());
+            }
+        }
+    }
+
+    disallowed
+}
+
+fn is_disallowed(url: &Url, prefixes: &[String]) -> bool {
+    let path = url.path();
+    prefixes.iter().any(|p| p == "/" || path.starts_with(p))
+}
+
+fn normalize_url(mut url: Url) -> String {
+    url.set_fragment(None);
+    url.to_string()
+}
+
+fn extract_title(document: &Html) -> String {
+    let selector = Selector::parse("title").expect("valid title selector");
+    document
+        .select(&selector)
+        .next()
+        .map(|element| {
+            element
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "(No page title)".to_string())
+}
+
+fn extract_clean_text(document: &Html) -> String {
+    let skip_selector = Selector::parse("script, style, noscript").expect("valid skip selector");
+    let skipped_nodes: HashSet<_> = document.select(&skip_selector).map(|el| el.id()).collect();
+
+    let body_selector = Selector::parse("body").expect("valid body selector");
+    document
+        .select(&body_selector)
+        .next()
+        .map(|body| {
+            body.descendants()
+                .filter_map(|node| {
+                    let mut curr = Some(node);
+                    while let Some(n) = curr {
+                        if skipped_nodes.contains(&n.id()) {
+                            return None;
+                        }
+                        curr = n.parent();
+                    }
+                    node.value().as_text().map(|t| t.text.as_ref())
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+fn extract_links(
+    document: &Html,
+    base_url: &Url,
+    seed_host: Option<&str>,
+    config: &Config,
+) -> Vec<Url> {
+    let link_selector = Selector::parse("a[href]").expect("valid link selector");
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+
+    for element in document.select(&link_selector) {
+        let Some(href) = element.value().attr("href") else {
+            continue;
+        };
+        let Ok(mut absolute_url) = base_url.join(href) else {
+            continue;
+        };
+        absolute_url.set_fragment(None);
+
+        let scheme_ok = if config.safety.allow_only_http_and_https {
+            matches!(absolute_url.scheme(), "http" | "https")
+        } else {
+            !absolute_url.cannot_be_base()
+        };
+        if !scheme_ok {
+            continue;
+        }
+
+        if config.crawl.same_host_only {
+            if let (Some(seed), Some(host)) = (seed_host, absolute_url.host_str()) {
+                if !seed.eq_ignore_ascii_case(host) {
+                    continue;
+                }
+            }
+        }
+
+        let key = absolute_url.to_string();
+        if seen.insert(key) {
+            links.push(absolute_url);
+            if links.len() >= config.crawler.max_links_per_page {
+                break;
+            }
+        }
+    }
+
+    links
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -209,118 +400,146 @@ async fn main() -> Result<()> {
         .context("Usage: cargo run -- https://example.com")?;
 
     let start_url = Url::parse(&input).context("The supplied URL is invalid")?;
+    validate_url(&start_url, &config)?;
 
     if config.crawler.max_page_size_mb == 0 {
         bail!("crawler.max_page_size_mb must be greater than zero");
     }
+    if config.crawl.max_pages == 0 {
+        bail!("crawl.max_pages must be greater than zero");
+    }
 
-    let max_html_bytes = config.crawler.max_page_size_mb
+    let max_html_bytes = config
+        .crawler
+        .max_page_size_mb
         .saturating_mul(1024)
         .saturating_mul(1024);
 
-    println!("Luna Crawler v0.3 - destination safety enabled");
-    println!("Starting URL: {start_url}");
-    println!("Config loaded successfully.");
     println!(
-        "Politeness settings: max_concurrent_requests={}, delay={}ms, respect_robots_txt={}",
-        config.politeness.max_concurrent_requests,
-        config.politeness.delay_between_requests_ms,
-        config.politeness.respect_robots_txt
+        "Luna Crawler v0.4 - destination safety enabled (max_depth={}, max_pages={}, output={})",
+        config.crawl.max_depth, config.crawl.max_pages, config.crawl.output_file
     );
 
     if !config.safety.block_private_network_addresses {
         println!("WARNING: private-network blocking is disabled in config.toml");
     }
 
-    let (mut response, final_url) =
-        fetch_safely(start_url, &config, max_html_bytes).await?;
+    let seed_host = start_url.host_str().map(|s| s.to_ascii_lowercase());
+    let mut queue: VecDeque<(Url, usize)> = VecDeque::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut robots_cache: HashMap<String, Vec<String>> = HashMap::new();
 
-    println!("Final URL: {final_url}");
-    println!("HTTP status: {}", response.status());
+    visited.insert(normalize_url(start_url.clone()));
+    queue.push_back((start_url, 0));
 
-    if let Some(content_type) = response.headers().get(header::CONTENT_TYPE) {
-        let value = content_type.to_str().unwrap_or("");
-        if !value.contains("text/html") && !value.contains("application/xhtml+xml") {
-            bail!("URL did not return HTML (Content-Type: {value})");
+    let mut out_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&config.crawl.output_file)
+        .with_context(|| format!("Could not open output file {}", config.crawl.output_file))?;
+
+    let mut fetched_count = 0usize;
+
+    while let Some((url, depth)) = queue.pop_front() {
+        if fetched_count >= config.crawl.max_pages {
+            break;
         }
-    }
 
-    let mut html_bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("Could not read response body")?
-    {
-        if html_bytes.len().saturating_add(chunk.len()) > max_html_bytes {
-            bail!("Page exceeded the configured size limit while downloading");
+        let host_key = url.host_str().unwrap_or("").to_ascii_lowercase();
+        if config.politeness.respect_robots_txt && !host_key.is_empty() {
+            if !robots_cache.contains_key(&host_key) {
+                let rules = fetch_disallowed_prefixes(&url, &config).await;
+                robots_cache.insert(host_key.clone(), rules);
+            }
+            if let Some(rules) = robots_cache.get(&host_key) {
+                if is_disallowed(&url, rules) {
+                    warn!(%url, "Skipped due to robots.txt");
+                    continue;
+                }
+            }
         }
-        html_bytes.extend_from_slice(&chunk);
-    }
 
-    let html = String::from_utf8_lossy(&html_bytes);
-    let document = Html::parse_document(&html);
+        if fetched_count > 0 && config.politeness.delay_between_requests_ms > 0 {
+            sleep(Duration::from_millis(config.politeness.delay_between_requests_ms)).await;
+        }
 
-    let title_selector = Selector::parse("title").expect("valid title selector");
-    let title = document
-        .select(&title_selector)
-        .next()
-        .map(|element| element.text().collect::<String>().trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "(No page title)".to_string());
-
-    let body_selector = Selector::parse("body").expect("valid body selector");
-    let page_text = document
-        .select(&body_selector)
-        .next()
-        .map(|element| {
-            element.text().collect::<Vec<_>>().join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-
-    println!("\nTitle: {title}");
-    println!("Extracted text: {} characters", page_text.chars().count());
-    let preview: String = page_text.chars().take(700).collect();
-    println!("\nText preview:\n{}", if preview.is_empty() {
-        "(No body text found)"
-    } else {
-        &preview
-    });
-
-    let link_selector = Selector::parse("a[href]").expect("valid link selector");
-    let mut links = HashSet::new();
-
-    for element in document.select(&link_selector) {
-        let Some(href) = element.value().attr("href") else {
-            continue;
+        info!(%url, depth, "Fetching page");
+        let (mut response, final_url) = match fetch_safely(url.clone(), &config, max_html_bytes).await {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(%url, error = %e, "Fetch failed");
+                continue;
+            }
         };
-        let Ok(mut absolute_url) = final_url.join(href) else {
-            continue;
-        };
-        absolute_url.set_fragment(None);
 
-        if matches!(absolute_url.scheme(), "http" | "https")
-            && links.len() < config.crawler.max_links_per_page
+        if let Some(content_type) = response.headers().get(header::CONTENT_TYPE) {
+            let value = content_type.to_str().unwrap_or("").to_ascii_lowercase();
+            if !value.contains("text/html") && !value.contains("application/xhtml+xml") {
+                warn!(%url, "Skipped non-HTML Content-Type: {value}");
+                continue;
+            }
+        }
+
+        let mut html_bytes = Vec::new();
+        let mut exceeded = false;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("Could not read response body")?
         {
-            links.insert(absolute_url.to_string());
+            if html_bytes.len().saturating_add(chunk.len()) > max_html_bytes {
+                exceeded = true;
+                break;
+            }
+            html_bytes.extend_from_slice(&chunk);
+        }
+        if exceeded {
+            warn!(%url, "Page exceeded configured size limit while downloading");
+            continue;
+        }
+
+        let html = String::from_utf8_lossy(&html_bytes);
+        let document = Html::parse_document(&html);
+
+        let title = extract_title(&document);
+        let page_text = extract_clean_text(&document);
+        let preview: String = page_text.chars().take(700).collect();
+
+        let discovered = extract_links(&document, &final_url, seed_host.as_deref(), &config);
+
+        let record = CrawledPage {
+            url: url.to_string(),
+            final_url: final_url.to_string(),
+            depth,
+            title: title.clone(),
+            text_length: page_text.chars().count(),
+            text_preview: preview,
+            links: discovered.iter().map(ToString::to_string).collect(),
+        };
+
+        let line = serde_json::to_string(&record)?;
+        writeln!(out_file, "{line}")?;
+
+        fetched_count += 1;
+        println!(
+            "[{fetched_count}/{}] depth={depth} | {title} | {final_url}",
+            config.crawl.max_pages
+        );
+
+        if depth < config.crawl.max_depth {
+            for next_url in discovered {
+                let key = normalize_url(next_url.clone());
+                if visited.insert(key) {
+                    queue.push_back((next_url, depth + 1));
+                }
+            }
         }
     }
 
-    let mut links: Vec<String> = links.into_iter().collect();
-    links.sort();
-
-    println!("\nDiscovered links (up to {}):", config.crawler.max_links_per_page);
-    if links.is_empty() {
-        println!("No valid links found.");
-    } else {
-        for (index, link) in links.iter().enumerate() {
-            println!("{}. {}", index + 1, link);
-        }
-    }
-
-    println!("\nDone. This version fetches one page; recursive crawling and robots.txt are not implemented yet.");
+    println!(
+        "\nDone. Saved {fetched_count} page(s) to {}.",
+        config.crawl.output_file
+    );
     Ok(())
 }
 
