@@ -2,15 +2,6 @@ name: Run Luna Crawler
 
 on:
   workflow_dispatch:
-    inputs:
-      max_pages:
-        description: "Max pages per seed URL (overrides config.toml for this run)"
-        required: false
-        default: "250"
-      max_depth:
-        description: "Max crawl depth (overrides config.toml for this run)"
-        required: false
-        default: "3"
 
 permissions:
   contents: read
@@ -18,38 +9,27 @@ permissions:
 jobs:
   build-and-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: engineering
+            urls: https://engineeringstatics.org/ https://mechanicsmap.psu.edu/ https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
+          - name: openstax
+            urls: https://openstax.org/books/calculus-volume-1/pages/preface https://openstax.org/books/calculus-volume-2/pages/preface https://openstax.org/books/calculus-volume-3/pages/preface https://openstax.org/books/university-physics-volume-1/pages/preface https://openstax.org/books/university-physics-volume-2/pages/preface https://openstax.org/books/university-physics-volume-3/pages/preface https://openstax.org/books/chemistry-2e/pages/preface
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Apply run limits to config.toml
-        run: |
-          python3 - <<'PY'
-          import os, re
-          path = "config.toml"
-          txt = open(path, encoding="utf-8").read()
-          max_pages = os.environ.get("INPUT_MAX_PAGES", "250").strip()
-          max_depth = os.environ.get("INPUT_MAX_DEPTH", "3").strip()
-          txt = re.sub(r'(?m)^max_pages\s*=\s*\d+', f'max_pages = {max_pages}', txt)
-          txt = re.sub(r'(?m)^max_depth\s*=\s*\d+', f'max_depth = {max_depth}', txt)
-          open(path, "w", encoding="utf-8").write(txt)
-          PY
-        env:
-          INPUT_MAX_PAGES: ${{ github.event.inputs.max_pages }}
-          INPUT_MAX_DEPTH: ${{ github.event.inputs.max_depth }}
-
       - name: Crawl sites
         run: |
+          sed -i 's/^max_pages = .*/max_pages = 500/' config.toml
           cargo build --release
           : > all.jsonl
-          for url in \
-            https://ar.wikipedia.org/ \
-            https://developer.mozilla.org/en-US/docs/Web \
-            https://docs.python.org/3/tutorial/ \
-            https://doc.rust-lang.org/book/
+          for url in ${{ matrix.urls }}
           do
-            rm -f crawl_results.jsonl crawl_results.jsonl.state.json
+            rm -f crawl_results.jsonl
             cargo run --release -- "$url" || echo "::warning::Crawl failed: $url"
             if [ -f crawl_results.jsonl ]; then
               cat crawl_results.jsonl >> all.jsonl
@@ -61,56 +41,39 @@ jobs:
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          UPLOAD_OFFSET: "0"
         run: |
           python3 - <<'PY'
           import json, os, sys, time, urllib.request, urllib.error
 
           rows = {}
-          with open("all.jsonl", encoding="utf-8") as fh:
-              for line in fh:
-                  if not line.strip():
-                      continue
-                  try:
-                      p = json.loads(line)
-                  except json.JSONDecodeError:
-                      continue
-                  url = p.get("final_url") or p.get("url")
-                  if url:
-                      rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
+          for line in open("all.jsonl", encoding="utf-8"):
+              if not line.strip():
+                  continue
+              p = json.loads(line)
+              url = p.get("final_url") or p.get("url")
+              if url:
+                  rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
           rows = list(rows.values())
           if not rows:
               sys.exit("No pages crawled")
 
-          offset = max(0, int(os.environ.get("UPLOAD_OFFSET", "0").strip() or "0"))
           api = ("https://api.cloudflare.com/client/v4/accounts/"
                  + os.environ["CF_ACCOUNT_ID"].strip()
                  + "/d1/database/5d892ba1-4184-432f-9ef4-1d1baaa214dd/query")
           headers = {"Authorization": "Bearer " + os.environ["CF_API_TOKEN"].strip(),
                      "Content-Type": "application/json"}
 
-          uploaded = 0
-          for i in range(offset, len(rows), 30):
+          for i in range(0, len(rows), 30):
               chunk = rows[i:i + 30]
-              sql = ("INSERT OR IGNORE INTO pages (url, title, text_preview) VALUES "
-                     + ",".join(["(?,?,?)"] * len(chunk)))
+              sql = ("INSERT INTO pages (url, title, text_preview) VALUES "
+                     + ",".join(["(?,?,?)"] * len(chunk))
+                     + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
+                     + " text_preview=excluded.text_preview")
               body = json.dumps({"sql": sql, "params": [v for r in chunk for v in r]}).encode()
-
-              for attempt in range(5):
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(api, body, headers), timeout=60).read()
-                      break
-                  except urllib.error.HTTPError as e:
-                      detail = e.read().decode()[:500]
-                      if e.code in (429, 500, 502, 503, 504) and attempt < 4:
-                          time.sleep(2 ** (attempt + 1))
-                          continue
-                      if e.code == 429:
-                          sys.exit("D1 daily write limit reached. Re-run tomorrow with UPLOAD_OFFSET.")
-                      sys.exit(f"D1 error {e.code}: {detail}")
-
-              uploaded += len(chunk)
+              try:
+                  urllib.request.urlopen(urllib.request.Request(api, body, headers), timeout=60).read()
+              except urllib.error.HTTPError as e:
+                  sys.exit(f"D1 error {e.code}: {e.read().decode()[:500]}")
               time.sleep(0.5)
-
-          print(f"Processed {uploaded} rows (offset={offset}, total={len(rows)}) into D1")
+          print(f"Uploaded {len(rows)} pages to D1")
           PY
