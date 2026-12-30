@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: engineering
-            urls: https://engineeringstatics.org/ https://mechanicsmap.psu.edu/ https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
+            urls: https://engineeringstatics.org/ https://mechanicsmap.org/ https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
           - name: openstax
             urls: https://openstax.org/books/calculus-volume-1/pages/preface https://openstax.org/books/calculus-volume-2/pages/preface https://openstax.org/books/calculus-volume-3/pages/preface https://openstax.org/books/university-physics-volume-1/pages/preface https://openstax.org/books/university-physics-volume-2/pages/preface https://openstax.org/books/university-physics-volume-3/pages/preface https://openstax.org/books/chemistry-2e/pages/preface
     steps:
@@ -24,7 +24,7 @@ jobs:
 
       - name: Crawl sites
         run: |
-          sed -i 's/^max_pages = .*/max_pages = 500/' config.toml
+          sed -i 's/^max_pages = .*/max_pages = 1000/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = 6/' config.toml
           cargo build --release
           : > all.jsonl
           for url in ${{ matrix.urls }}
