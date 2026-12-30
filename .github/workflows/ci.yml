@@ -2,6 +2,15 @@ name: Run Luna Crawler
 
 on:
   workflow_dispatch:
+    inputs:
+      max_pages:
+        description: "Max pages per crawl run"
+        required: false
+        default: "2500"
+      max_depth:
+        description: "Max crawl depth"
+        required: false
+        default: "5"
 
 permissions:
   contents: read
@@ -14,17 +23,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: engineering
-            urls: https://engineeringstatics.org/ https://mechanicsmap.org/ https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
-          - name: openstax
-            urls: https://openstax.org/books/calculus-volume-1/pages/preface https://openstax.org/books/calculus-volume-2/pages/preface https://openstax.org/books/calculus-volume-3/pages/preface https://openstax.org/books/university-physics-volume-1/pages/preface https://openstax.org/books/university-physics-volume-2/pages/preface https://openstax.org/books/university-physics-volume-3/pages/preface https://openstax.org/books/chemistry-2e/pages/preface
+          - name: statics-mechanics
+            urls: https://engineeringstatics.org/ https://mechanicsmap.org/
+          - name: libretexts-me
+            urls: https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
+          - name: openstax-math
+            urls: https://openstax.org/books/calculus-volume-1/pages/preface https://openstax.org/books/calculus-volume-2/pages/preface https://openstax.org/books/calculus-volume-3/pages/preface
+          - name: openstax-phys-chem
+            urls: https://openstax.org/books/university-physics-volume-1/pages/preface https://openstax.org/books/university-physics-volume-2/pages/preface https://openstax.org/books/university-physics-volume-3/pages/preface https://openstax.org/books/chemistry-2e/pages/preface
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
       - name: Crawl sites
         run: |
-          sed -i 's/^max_pages = .*/max_pages = 1000/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = 6/' config.toml
+          MAX_PAGES="${{ inputs.max_pages }}"
+          MAX_DEPTH="${{ inputs.max_depth }}"
+          sed -i "s/^max_pages = .*/max_pages = ${MAX_PAGES}/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = ${MAX_DEPTH}/" config.toml
           cargo build --release
           : > all.jsonl
           for url in ${{ matrix.urls }}
@@ -46,13 +70,14 @@ jobs:
           import json, os, sys, time, urllib.request, urllib.error
 
           rows = {}
-          for line in open("all.jsonl", encoding="utf-8"):
-              if not line.strip():
-                  continue
-              p = json.loads(line)
-              url = p.get("final_url") or p.get("url")
-              if url:
-                  rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
+          with open("all.jsonl", encoding="utf-8") as f:
+              for line in f:
+                  if not line.strip():
+                      continue
+                  p = json.loads(line)
+                  url = p.get("final_url") or p.get("url")
+                  if url:
+                      rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
           rows = list(rows.values())
           if not rows:
               sys.exit("No pages crawled")
@@ -60,20 +85,24 @@ jobs:
           api = ("https://api.cloudflare.com/client/v4/accounts/"
                  + os.environ["CF_ACCOUNT_ID"].strip()
                  + "/d1/database/5d892ba1-4184-432f-9ef4-1d1baaa214dd/query")
-          headers = {"Authorization": "Bearer " + os.environ["CF_API_TOKEN"].strip(),
-                     "Content-Type": "application/json"}
+          headers = {
+              "Authorization": "Bearer " + os.environ["CF_API_TOKEN"].strip(),
+              "Content-Type": "application/json",
+          }
 
           for i in range(0, len(rows), 30):
               chunk = rows[i:i + 30]
-              sql = ("INSERT INTO pages (url, title, text_preview) VALUES "
-                     + ",".join(["(?,?,?)"] * len(chunk))
-                     + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
-                     + " text_preview=excluded.text_preview")
+              sql = (
+                  "INSERT INTO pages (url, title, text_preview) VALUES "
+                  + ",".join(["(?,?,?)"] * len(chunk))
+                  + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
+                  + " text_preview=excluded.text_preview"
+              )
               body = json.dumps({"sql": sql, "params": [v for r in chunk for v in r]}).encode()
               try:
                   urllib.request.urlopen(urllib.request.Request(api, body, headers), timeout=60).read()
               except urllib.error.HTTPError as e:
                   sys.exit(f"D1 error {e.code}: {e.read().decode()[:500]}")
-              time.sleep(0.5)
-          print(f"Uploaded {len(rows)} pages to D1")
+              time.sleep(0.3)
+          print(f"Uploaded {len(rows)} unique pages to D1")
           PY
