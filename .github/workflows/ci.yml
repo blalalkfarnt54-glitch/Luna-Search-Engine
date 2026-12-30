@@ -1,4 +1,4 @@
-name: Run Luna Crawler
+name: Run Luna Crawler - More Science
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       max_pages:
         description: "Max pages per crawl run"
         required: false
-        default: "2500"
+        default: "3500"
       max_depth:
         description: "Max crawl depth"
         required: false
@@ -23,14 +23,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: statics-mechanics
-            urls: https://engineeringstatics.org/ https://mechanicsmap.org/
-          - name: libretexts-me
-            urls: https://eng.libretexts.org/Bookshelves/Mechanical_Engineering
-          - name: openstax-math
-            urls: https://openstax.org/books/calculus-volume-1/pages/preface https://openstax.org/books/calculus-volume-2/pages/preface https://openstax.org/books/calculus-volume-3/pages/preface
-          - name: openstax-phys-chem
-            urls: https://openstax.org/books/university-physics-volume-1/pages/preface https://openstax.org/books/university-physics-volume-2/pages/preface https://openstax.org/books/university-physics-volume-3/pages/preface https://openstax.org/books/chemistry-2e/pages/preface
+          - name: thermo-fluids-aero
+            urls: https://eng.libretexts.org/Bookshelves/Thermodynamics_and_Related_Fields https://eng.libretexts.org/Bookshelves/Civil_Engineering https://eng.libretexts.org/Bookshelves/Aerospace_Engineering
+          - name: elec-materials-mfg
+            urls: https://eng.libretexts.org/Bookshelves/Electrical_Engineering https://eng.libretexts.org/Bookshelves/Materials_Science https://eng.libretexts.org/Bookshelves/Industrial_and_Systems_Engineering
+          - name: math-advanced
+            urls: https://math.libretexts.org/Bookshelves/Differential_Equations https://math.libretexts.org/Bookshelves/Linear_Algebra https://openstax.org/books/introductory-statistics/pages/preface
+          - name: physics-chem-extra
+            urls: https://openstax.org/books/college-physics-2e/pages/preface https://openstax.org/books/astronomy-2e/pages/preface https://chem.libretexts.org/Bookshelves/Physical_and_Theoretical_Chemistry_Textbook_Maps
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
