@@ -20,6 +20,8 @@ struct Config {
     safety: SafetyConfig,
     #[serde(default)]
     crawl: CrawlConfig,
+    #[serde(default)]
+    exclude: ExcludeConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +67,16 @@ impl Default for CrawlConfig {
             output_file: default_output_file(),
         }
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExcludeConfig {
+    #[serde(default)]
+    path_patterns: Vec<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
+    min_text_chars: usize,
 }
 
 fn default_max_depth() -> usize {
@@ -290,6 +302,31 @@ fn normalize_url(mut url: Url) -> String {
     url.to_string()
 }
 
+// Exclusion rules from config.toml [exclude]: allowed hosts and blocked path patterns.
+fn is_allowed_url(url: &Url, ex: &ExcludeConfig) -> bool {
+    let raw_host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = raw_host.strip_prefix("www.").unwrap_or(raw_host.as_str()).to_string();
+
+    if !ex.allowed_hosts.is_empty()
+        && !ex
+            .allowed_hosts
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+    {
+        return false;
+    }
+
+    let mut path = url.path().to_ascii_lowercase();
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(&q.to_ascii_lowercase());
+    }
+
+    !ex.path_patterns
+        .iter()
+        .any(|p| path.contains(&p.to_ascii_lowercase()))
+}
+
 fn extract_title(document: &Html) -> String {
     let selector = Selector::parse("title").expect("valid title selector");
     document
@@ -370,6 +407,10 @@ fn extract_links(
                     continue;
                 }
             }
+        }
+
+        if !is_allowed_url(&absolute_url, &config.exclude) {
+            continue;
         }
 
         let key = absolute_url.to_string();
@@ -531,6 +572,15 @@ async fn main() -> Result<()> {
             }
         };
 
+        // Check the final destination after redirects, not only the link we followed.
+        if !is_allowed_url(&final_url, &config.exclude)
+            || (config.crawl.same_host_only
+                && final_url.host_str().map(|h| h.to_ascii_lowercase()) != seed_host)
+        {
+            warn!(%url, %final_url, "Redirected outside allowed hosts or excluded path");
+            continue;
+        }
+
         if let Some(content_type) = response.headers().get(header::CONTENT_TYPE) {
             let value = content_type.to_str().unwrap_or("").to_ascii_lowercase();
             if !value.contains("text/html") && !value.contains("application/xhtml+xml") {
@@ -566,24 +616,30 @@ async fn main() -> Result<()> {
 
         let discovered = extract_links(&document, &final_url, seed_host.as_deref(), &config);
 
-        let record = CrawledPage {
-            url: url.to_string(),
-            final_url: final_url.to_string(),
-            depth,
-            title: title.clone(),
-            text_length: page_text.chars().count(),
-            text_preview: preview,
-            links: discovered.iter().map(ToString::to_string).collect(),
-        };
+        // Short pages (like table-of-contents) are not saved, but their links are still followed.
+        let keep = page_text.chars().count() >= config.exclude.min_text_chars;
+        if keep {
+            let record = CrawledPage {
+                url: url.to_string(),
+                final_url: final_url.to_string(),
+                depth,
+                title: title.clone(),
+                text_length: page_text.chars().count(),
+                text_preview: preview,
+                links: discovered.iter().map(ToString::to_string).collect(),
+            };
 
-        let line = serde_json::to_string(&record)?;
-        writeln!(out_file, "{line}")?;
+            let line = serde_json::to_string(&record)?;
+            writeln!(out_file, "{line}")?;
 
-        fetched_count += 1;
-        println!(
-            "[{fetched_count}/{}] depth={depth} | {title} | {final_url}",
-            config.crawl.max_pages
-        );
+            fetched_count += 1;
+            println!(
+                "[{fetched_count}/{}] depth={depth} | {title} | {final_url}",
+                config.crawl.max_pages
+            );
+        } else {
+            info!(%url, chars = page_text.chars().count(), "Page too short, not saved");
+        }
 
         if depth < config.crawl.max_depth {
             for next_url in discovered {
@@ -626,5 +682,20 @@ mod tests {
             let ip: IpAddr = value.parse().unwrap();
             assert!(!is_public_ip(ip), "{value} should be blocked");
         }
+    }
+
+    #[test]
+    fn exclusion_rules_block_contact_and_allow_books() {
+        let ex = ExcludeConfig {
+            path_patterns: vec!["/contact".into(), "/faq".into()],
+            allowed_hosts: vec!["openstax.org".into()],
+            min_text_chars: 300,
+        };
+        let contact = Url::parse("https://openstax.org/contact").unwrap();
+        let book = Url::parse("https://openstax.org/books/astronomy-2e/pages/1-1").unwrap();
+        let rice = Url::parse("https://riceconnect.rice.edu/donation").unwrap();
+        assert!(!is_allowed_url(&contact, &ex));
+        assert!(is_allowed_url(&book, &ex));
+        assert!(!is_allowed_url(&rice, &ex));
     }
 }
