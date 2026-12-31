@@ -6,7 +6,7 @@ on:
       max_pages:
         description: "Max pages per URL"
         required: false
-        default: "3500"
+        default: "2350"
       max_depth:
         description: "Max crawl depth"
         required: false
@@ -18,7 +18,7 @@ permissions:
 jobs:
   build-and-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 1000
     strategy:
       fail-fast: false
       matrix:
