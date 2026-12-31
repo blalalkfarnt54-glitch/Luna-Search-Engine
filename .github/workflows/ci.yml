@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       max_pages:
-        description: "Max pages per crawl run"
+        description: "Max pages per URL"
         required: false
-        default: "3500"
+        default: "5000"
       max_depth:
         description: "Max crawl depth"
         required: false
@@ -49,6 +49,11 @@ jobs:
           MAX_PAGES="${{ inputs.max_pages }}"
           MAX_DEPTH="${{ inputs.max_depth }}"
           sed -i "s/^max_pages = .*/max_pages = ${MAX_PAGES}/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = ${MAX_DEPTH}/" config.toml
+          if grep -q '^delay_seconds' config.toml; then
+            sed -i "s/^delay_seconds = .*/delay_seconds = 0.5/" config.toml
+          else
+            echo "delay_seconds = 0.5" >> config.toml
+          fi
           cargo build --release
           : > all.jsonl
           for url in ${{ matrix.urls }}
@@ -67,7 +72,19 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
           python3 - <<'PY'
-          import json, os, sys, time, urllib.request, urllib.error
+          import json, os, re, sys, time, urllib.request, urllib.error
+
+          def classify(url):
+              u = url.lower()
+              if re.search(r"statics|mechanic|dynamics|strength|structural|truss|beam", u):
+                  return "statics"
+              if "phys.libretexts" in u or "physics" in u or "astronomy" in u:
+                  return "physics"
+              if "math.libretexts" in u or "proofwiki" in u or "planetmath" in u or "encyclopediaofmath" in u or "nlab" in u or "stacks.math" in u or "statistics" in u or "stats.libretexts" in u or "differential" in u or "linear_algebra" in u or "linear-algebra" in u:
+                  return "math"
+              if "wikibooks" in u or "wikiversity" in u or "ocw.mit.edu" in u:
+                  return "science"
+              return "science"
 
           rows = {}
           with open("all.jsonl", encoding="utf-8") as f:
@@ -77,7 +94,7 @@ jobs:
                   p = json.loads(line)
                   url = p.get("final_url") or p.get("url")
                   if url:
-                      rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000]]
+                      rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000], classify(url)]
           rows = list(rows.values())
           if not rows:
               sys.exit("No pages crawled")
@@ -93,10 +110,10 @@ jobs:
           for i in range(0, len(rows), 30):
               chunk = rows[i:i + 30]
               sql = (
-                  "INSERT INTO pages (url, title, text_preview) VALUES "
-                  + ",".join(["(?,?,?)"] * len(chunk))
+                  "INSERT INTO pages (url, title, text_preview, topic) VALUES "
+                  + ",".join(["(?,?,?,?)"] * len(chunk))
                   + " ON CONFLICT(url) DO UPDATE SET title=excluded.title,"
-                  + " text_preview=excluded.text_preview"
+                  + " text_preview=excluded.text_preview, topic=excluded.topic"
               )
               body = json.dumps({"sql": sql, "params": [v for r in chunk for v in r]}).encode()
               try:
