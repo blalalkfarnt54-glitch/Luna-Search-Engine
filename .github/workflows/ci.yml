@@ -15,6 +15,10 @@ on:
         description: "Run only this job name (leave empty to run all)"
         required: false
         default: ""
+      skip_crawl:
+        description: "Skip crawling and reuse cached all.jsonl (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -28,21 +32,22 @@ jobs:
       matrix:
         include:
           - name: thermo-fluids-aero
-            urls: https://eng.libretexts.org/Bookshelves/Thermodynamics_and_Related_Fields https://eng.libretexts.org/Bookshelves/Civil_Engineering https://eng.libretexts.org/Bookshelves/Aerospace_Engineering
+            urls: https://eng.libretexts.org/Bookshelves/Chemical_Engineering https://eng.libretexts.org/Bookshelves/Bioengineering https://ocw.mit.edu/courses/mechanical-engineering
           - name: elec-materials-mfg
-            urls: https://eng.libretexts.org/Bookshelves/Electrical_Engineering https://eng.libretexts.org/Bookshelves/Materials_Science https://eng.libretexts.org/Bookshelves/Industrial_and_Systems_Engineering
+            urls: https://eng.libretexts.org/Bookshelves/Computer_Science https://eng.libretexts.org/Bookshelves/Electronics https://eng.libretexts.org/Bookshelves/Manufacturing_and_Design
           - name: math-advanced
-            urls: https://math.libretexts.org/Bookshelves/Differential_Equations https://math.libretexts.org/Bookshelves/Linear_Algebra https://openstax.org/books/introductory-statistics/pages/preface
+            urls: https://proofwiki.org/wiki/Category:Calculus https://planetmath.org/ https://math.libretexts.org/Bookshelves/Calculus
           - name: physics-chem-extra
-            urls: https://openstax.org/books/college-physics-2e/pages/preface https://openstax.org/books/astronomy-2e/pages/preface https://chem.libretexts.org/Bookshelves/Physical_and_Theoretical_Chemistry_Textbook_Maps
+            urls: https://openstax.org/books/university-physics-volume-1/pages/1-introduction https://chem.libretexts.org/Bookshelves/Organic_Chemistry https://en.wikibooks.org/wiki/General_Chemistry
     steps:
       - uses: actions/checkout@v4
         if: ${{ inputs.only == '' || inputs.only == matrix.name }}
+
       - uses: dtolnay/rust-toolchain@stable
-        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
+        if: ${{ (inputs.only == '' || inputs.only == matrix.name) && inputs.skip_crawl != 'true' }}
 
       - name: Cache Cargo
-        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
+        if: ${{ (inputs.only == '' || inputs.only == matrix.name) && inputs.skip_crawl != 'true' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -51,8 +56,17 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Crawl sites
+      - name: Restore previous crawl cache
         if: ${{ inputs.only == '' || inputs.only == matrix.name }}
+        uses: actions/cache/restore@v4
+        with:
+          path: all.jsonl
+          key: crawl-data-${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: |
+            crawl-data-${{ matrix.name }}-
+
+      - name: Crawl sites
+        if: ${{ (inputs.only == '' || inputs.only == matrix.name) && inputs.skip_crawl != 'true' }}
         run: |
           MAX_PAGES="${{ inputs.max_pages }}"
           MAX_DEPTH="${{ inputs.max_depth }}"
@@ -61,7 +75,7 @@ jobs:
           sed -i "s/^max_concurrent_requests = .*/max_concurrent_requests = 2/" config.toml
           grep -E "^(delay_between_requests_ms|max_concurrent_requests|max_pages|max_depth) " config.toml
           cargo build --release
-          : > all.jsonl
+          touch all.jsonl
           for url in ${{ matrix.urls }}
           do
             rm -f crawl_results.jsonl
@@ -72,6 +86,13 @@ jobs:
             fi
           done
 
+      - name: Save crawl cache
+        if: ${{ always() && (inputs.only == '' || inputs.only == matrix.name) }}
+        uses: actions/cache/save@v4
+        with:
+          path: all.jsonl
+          key: crawl-data-${{ matrix.name }}-${{ github.run_id }}
+
       - name: Save raw crawl (kept even if upload fails)
         if: ${{ always() && (inputs.only == '' || inputs.only == matrix.name) }}
         uses: actions/upload-artifact@v4
@@ -81,7 +102,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload to D1
+      - name: Upload to D1 (skip already existing URLs)
         if: ${{ inputs.only == '' || inputs.only == matrix.name }}
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
@@ -125,22 +146,8 @@ jobs:
                   return "math"
               return "science"
 
-          rows = {}
-          skipped = 0
-          with open("all.jsonl", encoding="utf-8") as f:
-              for line in f:
-                  if not line.strip():
-                      continue
-                  p = json.loads(line)
-                  url = p.get("final_url") or p.get("url")
-                  text = (p.get("text_preview") or "")
-                  if not url or not allowed(url) or len(text) < 300:
-                      skipped += 1
-                      continue
-                  rows[url] = [url, p.get("title") or "", text[:2000], classify(url)]
-          rows = list(rows.values())
-          if not rows:
-              sys.exit("No pages crawled")
+          if not os.path.exists("all.jsonl"):
+              sys.exit("all.jsonl not found")
 
           api = ("https://api.cloudflare.com/client/v4/accounts/"
                  + os.environ["CF_ACCOUNT_ID"].strip()
@@ -149,6 +156,45 @@ jobs:
               "Authorization": "Bearer " + os.environ["CF_API_TOKEN"].strip(),
               "Content-Type": "application/json",
           }
+
+          existing_urls = set()
+          try:
+              body = json.dumps({"sql": "SELECT url FROM pages"}).encode()
+              resp = json.loads(urllib.request.urlopen(urllib.request.Request(api, body, headers), timeout=60).read().decode())
+              for res in resp.get("result", []):
+                  for r in res.get("results", []):
+                      if r.get("url"):
+                          existing_urls.add(r["url"])
+              print(f"Found {len(existing_urls)} existing URLs in D1")
+          except Exception as e:
+              print(f"::warning::Could not fetch existing URLs, will rely on ON CONFLICT: {e}")
+
+          rows = {}
+          skipped = 0
+          already_in_d1 = 0
+          with open("all.jsonl", encoding="utf-8") as f:
+              for line in f:
+                  if not line.strip():
+                      continue
+                  try:
+                      p = json.loads(line)
+                  except json.JSONDecodeError:
+                      skipped += 1
+                      continue
+                  url = p.get("final_url") or p.get("url")
+                  text = (p.get("text_preview") or "")
+                  if not url or not allowed(url) or len(text) < 300:
+                      skipped += 1
+                      continue
+                  if url in existing_urls:
+                      already_in_d1 += 1
+                      continue
+                  rows[url] = [url, p.get("title") or "", text[:2000], classify(url)]
+
+          rows = list(rows.values())
+          if not rows:
+              print(f"No new pages to upload (already in D1: {already_in_d1}, skipped by filter: {skipped})")
+              sys.exit(0)
 
           for i in range(0, len(rows), 20):
               chunk = rows[i:i + 20]
@@ -164,5 +210,5 @@ jobs:
               except urllib.error.HTTPError as e:
                   sys.exit(f"D1 error {e.code}: {e.read().decode()[:500]}")
               time.sleep(0.3)
-          print(f"Uploaded {len(rows)} unique pages to D1, skipped {skipped} by filter")
+          print(f"Uploaded {len(rows)} NEW unique pages to D1 (already in D1: {already_in_d1}, skipped by filter: {skipped})")
           PY
