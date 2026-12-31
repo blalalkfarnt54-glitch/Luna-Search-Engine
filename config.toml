@@ -7,7 +7,7 @@ max_links_per_page = 50
 
 [politeness]
 max_concurrent_requests = 2
-delay_between_requests_ms = 1500
+delay_between_requests_ms = 1000
 respect_robots_txt = true
 
 [safety]
@@ -19,3 +19,21 @@ max_depth = 4
 max_pages = 200000
 same_host_only = true
 output_file = "crawl_results.jsonl"
+
+# قواعد الاستبعاد: الزاحف لازم يقرأها، وإلا بتتجاهل.
+# ملاحظة: الفلتر داخل خطوة الرفع في الـ workflow بيحمي القاعدة بغض النظر.
+[exclude]
+path_patterns = [
+  "/contact", "/faq", "/press", "/careers", "/jobs", "/tos", "/terms",
+  "/license", "/licensing", "/privacy", "/donation", "/donate", "/support",
+  "/blog", "/login", "/signin", "/signup", "/about", "/news", "/shop",
+  "/store", "/cart", "/account", "/search", "/feedback", "/accessibility",
+  "/sitemap", "/cookie", "/r/", "/help", "/user", "/talk", "/template",
+  "/category", "/file", "Special:", "action=", "oldid=", "printable="
+]
+allowed_hosts = [
+  "openstax.org", "libretexts.org", "wikibooks.org", "wikiversity.org",
+  "ocw.mit.edu", "proofwiki.org", "planetmath.org", "encyclopediaofmath.org",
+  "ncatlab.org", "stacks.math.columbia.edu"
+]
+min_text_chars = 300
