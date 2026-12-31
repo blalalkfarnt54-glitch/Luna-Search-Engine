@@ -6,7 +6,7 @@ on:
       max_pages:
         description: "Max pages per URL"
         required: false
-        default: "5000"
+        default: "3500"
       max_depth:
         description: "Max crawl depth"
         required: false
