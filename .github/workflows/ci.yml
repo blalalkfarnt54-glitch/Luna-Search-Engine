@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       max_pages:
-        description: "Max pages per URL"
+        description: "Max pages per URL (1500 = safe run)"
         required: false
         default: "2350"
       max_depth:
         description: "Max crawl depth"
         required: false
         default: "5"
+      only:
+        description: "Run only this job name (leave empty to run all)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ permissions:
 jobs:
   build-and-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 1000
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -33,9 +37,12 @@ jobs:
             urls: https://openstax.org/books/college-physics-2e/pages/preface https://openstax.org/books/astronomy-2e/pages/preface https://chem.libretexts.org/Bookshelves/Physical_and_Theoretical_Chemistry_Textbook_Maps
     steps:
       - uses: actions/checkout@v4
+        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
 
       - name: Cache Cargo
+        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
         uses: actions/cache@v4
         with:
           path: |
@@ -45,11 +52,12 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Crawl sites
+        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
         run: |
           MAX_PAGES="${{ inputs.max_pages }}"
           MAX_DEPTH="${{ inputs.max_depth }}"
           sed -i "s/^max_pages = .*/max_pages = ${MAX_PAGES}/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = ${MAX_DEPTH}/" config.toml
-          sed -i "s/^delay_between_requests_ms = .*/delay_between_requests_ms = 500/" config.toml
+          sed -i "s/^delay_between_requests_ms = .*/delay_between_requests_ms = 2000/" config.toml
           sed -i "s/^max_concurrent_requests = .*/max_concurrent_requests = 2/" config.toml
           grep -E "^(delay_between_requests_ms|max_concurrent_requests|max_pages|max_depth) " config.toml
           cargo build --release
@@ -64,7 +72,17 @@ jobs:
             fi
           done
 
+      - name: Save raw crawl (kept even if upload fails)
+        if: ${{ always() && (inputs.only == '' || inputs.only == matrix.name) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: crawl-${{ matrix.name }}
+          path: all.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload to D1
+        if: ${{ inputs.only == '' || inputs.only == matrix.name }}
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -132,8 +150,8 @@ jobs:
               "Content-Type": "application/json",
           }
 
-          for i in range(0, len(rows), 30):
-              chunk = rows[i:i + 30]
+          for i in range(0, len(rows), 20):
+              chunk = rows[i:i + 20]
               sql = (
                   "INSERT INTO pages (url, title, text_preview, topic) VALUES "
                   + ",".join(["(?,?,?,?)"] * len(chunk))
