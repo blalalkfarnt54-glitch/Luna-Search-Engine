@@ -49,11 +49,9 @@ jobs:
           MAX_PAGES="${{ inputs.max_pages }}"
           MAX_DEPTH="${{ inputs.max_depth }}"
           sed -i "s/^max_pages = .*/max_pages = ${MAX_PAGES}/; s/^max_links_per_page = .*/max_links_per_page = 500/; s/^max_depth = .*/max_depth = ${MAX_DEPTH}/" config.toml
-          if grep -q '^delay_seconds' config.toml; then
-            sed -i "s/^delay_seconds = .*/delay_seconds = 0.5/" config.toml
-          else
-            echo "delay_seconds = 0.5" >> config.toml
-          fi
+          sed -i "s/^delay_between_requests_ms = .*/delay_between_requests_ms = 500/" config.toml
+          sed -i "s/^max_concurrent_requests = .*/max_concurrent_requests = 2/" config.toml
+          grep -E "^(delay_between_requests_ms|max_concurrent_requests|max_pages|max_depth) " config.toml
           cargo build --release
           : > all.jsonl
           for url in ${{ matrix.urls }}
@@ -74,27 +72,54 @@ jobs:
           python3 - <<'PY'
           import json, os, re, sys, time, urllib.request, urllib.error
 
+          ALLOWED_HOSTS = ("openstax.org", "libretexts.org", "wikibooks.org", "wikiversity.org",
+                           "ocw.mit.edu", "proofwiki.org", "planetmath.org", "encyclopediaofmath.org",
+                           "ncatlab.org", "stacks.math.columbia.edu")
+          BLOCKED_PATH = re.compile(
+              r"/(contact|faq|press|careers|jobs|tos|terms|license|licensing|privacy|privacy-policy|"
+              r"donation|donate|support|blog|login|signin|signup|about|news|shop|store|cart|account|"
+              r"search|feedback|accessibility|sitemap|cookie|r/|help|user|talk|template|category|file)"
+              r"(/|$|\?)|Special:|action=|oldid=|printable=|/Special|/User:|/Talk:|/Help:|/Category:|/File:", re.I)
+
+          def allowed(url):
+              from urllib.parse import urlsplit
+              p = urlsplit(url)
+              host = p.netloc.lower().removeprefix("www.")
+              if not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+                  return False
+              if BLOCKED_PATH.search(p.path + ("?" + p.query if p.query else "")):
+                  return False
+              if host.endswith("openstax.org") and "/books/" not in p.path:
+                  return False
+              if host.endswith("libretexts.org") and not re.search(r"/(Bookshelves|Courses)/", p.path):
+                  return False
+              return True
+
           def classify(url):
               u = url.lower()
               if re.search(r"statics|mechanic|dynamics|strength|structural|truss|beam", u):
                   return "statics"
               if "phys.libretexts" in u or "physics" in u or "astronomy" in u:
                   return "physics"
-              if "math.libretexts" in u or "proofwiki" in u or "planetmath" in u or "encyclopediaofmath" in u or "nlab" in u or "stacks.math" in u or "statistics" in u or "stats.libretexts" in u or "differential" in u or "linear_algebra" in u or "linear-algebra" in u:
+              if any(k in u for k in ("math.libretexts", "proofwiki", "planetmath", "encyclopediaofmath",
+                                      "nlab", "stacks.math", "stats.libretexts", "differential",
+                                      "linear_algebra", "linear-algebra", "statistics")):
                   return "math"
-              if "wikibooks" in u or "wikiversity" in u or "ocw.mit.edu" in u:
-                  return "science"
               return "science"
 
           rows = {}
+          skipped = 0
           with open("all.jsonl", encoding="utf-8") as f:
               for line in f:
                   if not line.strip():
                       continue
                   p = json.loads(line)
                   url = p.get("final_url") or p.get("url")
-                  if url:
-                      rows[url] = [url, p.get("title") or "", (p.get("text_preview") or "")[:2000], classify(url)]
+                  text = (p.get("text_preview") or "")
+                  if not url or not allowed(url) or len(text) < 300:
+                      skipped += 1
+                      continue
+                  rows[url] = [url, p.get("title") or "", text[:2000], classify(url)]
           rows = list(rows.values())
           if not rows:
               sys.exit("No pages crawled")
@@ -121,5 +146,5 @@ jobs:
               except urllib.error.HTTPError as e:
                   sys.exit(f"D1 error {e.code}: {e.read().decode()[:500]}")
               time.sleep(0.3)
-          print(f"Uploaded {len(rows)} unique pages to D1")
+          print(f"Uploaded {len(rows)} unique pages to D1, skipped {skipped} by filter")
           PY
